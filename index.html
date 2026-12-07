@@ -1270,6 +1270,17 @@ function verLogRestore(source, cand, older) {
       cid: '', nm: '', ds: source + ' — تاريخ النسخة ' + verFmt(cand.ts) + (older ? ' (أقدم)' : ''), amt: null, old: null, dev: actDevice() }]);
   });
 }
+// فحص ملف النسخة: يرجع الـ DB أو يرمي خطأ بالسبب الحقيقي
+function verParseMiami(text, name, size) {
+  const tag = '«' + (name || 'الملف') + '»' + (size != null ? ' (' + (size / 1024).toFixed(0) + ' KB)' : '');
+  if (!text || !String(text).trim()) throw new Error(tag + ' فاضي — غالباً لسه متنزّلش من درايف على الجهاز. افتحه مرة من درايف وجرّب تاني');
+  let db; try { db = JSON.parse(String(text).replace(/^\uFEFF/, '')); }
+  catch (e) { throw new Error(tag + ' مش ملف JSON سليم (' + e.message + ') — يمكن يكون ناقص أو اتقطع أثناء التنزيل'); }
+  if (!db || typeof db !== 'object' || Array.isArray(db)) throw new Error(tag + ' مش نسخة ميامي');
+  const known = Object.keys(SECTIONS).filter(sid => db[sid] && Array.isArray(db[sid].clients));
+  if (!known.length) throw new Error(tag + ' مش نسخة من برنامج ميامي' + (/noor/i.test(name || '') ? ' — ده ملف أدوات نور الخليج' : '') + '. اختار ملف MiamiSales-backup');
+  return db;
+}
 // يستخدم قبل استبدال DB بالكامل (استعادة نسخة / استيراد ملف)
 function verGuardReplace(newDb, source) {
   const cur = verDbInfo(DB), cand = verDbInfo(newDb), older = verIsOlder(cand, cur);
@@ -1574,9 +1585,12 @@ function importData(e) {
 const file = e.target.files[0]; 
 if (!file) return;
 const r = new FileReader();
+r.onerror = () => toast('❌ ماقدرتش أقرا «' + file.name + '» — لو على درايف افتحه مرة الأول عشان يتنزّل', 'error', 7000);
 r.onload = ev => {
+let imported;
+try { imported = verParseMiami(ev.target.result, file.name, file.size); }
+catch (ex) { toast('❌ ' + ex.message, 'error', 8000); console.error(ex); return; }
 try {
-const imported = JSON.parse(ev.target.result);
 if (!verGuardReplace(imported, 'استيراد الملف ' + file.name)) return;
 DB = imported;
 verAfterReplace();
@@ -5992,19 +6006,38 @@ function toggleZeroClients(){
       cfg.last = today(); cfg.lastAt = new Date().toISOString(); save(); ui(); return true;
     }catch(e){ ui('err', e.message); return false; }
   }
+  async function restoreLatest(btn){
+    const h = await hGet(); if (!h){ toast('اختار فولدر درايف الأول', 'error'); return; }
+    if (!(await perm(h, true))){ ui('need'); return; }
+    const done = () => { if (btn){ btn.disabled = false; btn.textContent = '⬇️ استرجع آخر نسخة'; } };
+    if (btn){ btn.disabled = true; btn.textContent = 'جاري البحث…'; }
+    try{
+      const list = []; for await (const [n, e] of h.entries()){ if (e.kind === 'file' && /^MiamiSales-backup-\d{4}-\d{2}-\d{2}\.json$/.test(n)) list.push(n); }
+      if (!list.length){ toast('مفيش نسخ ميامي في الفولدر «' + h.name + '»', 'error', 6000); return done(); }
+      const name = list.sort().pop(), file = await (await h.getFileHandle(name)).getFile();
+      let db; try { db = verParseMiami(await file.text(), name, file.size); } catch (ex) { toast('❌ ' + ex.message, 'error', 8000); return done(); }
+      const when = new Date(file.lastModified).toLocaleString('en-GB', { day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit' });
+      if (!verGuardReplace(db, 'استرجاع آخر نسخة من درايف: ' + name + ' (اتحفظت ' + when + ')')) return done();
+      DB = db; verAfterReplace(); saveDB(); renderPage();
+      document.getElementById('gdModal')?.classList.remove('show');
+      toast('✅ اترجعت نسخة درايف ' + name, 'success', 5000);
+    }catch(e){ toast('❌ الاسترجاع فشل: ' + e.message, 'error', 6000); }
+    done();
+  }
   function ui(state, msg){
     const el = document.getElementById('gdBody'); if (!el) return;
     if (!supported()){ el.innerHTML = '<div class="gd-warn">المتصفح ده مابيدعمش الحفظ في فولدر. استخدم كروم أو إيدج على الكمبيوتر.</div>'; return; }
     const t = cfg.lastAt ? new Date(cfg.lastAt) : null;
     el.innerHTML = `<div class="gd-box"><p style="margin:0;color:#4d5370">اختار فولدر جوه «Google Drive (G:)» مرة واحدة، والبرنامج هيحط فيه نسخة كاملة كل يوم ودرايف يرفعها لوحده.</p>
       <div class="gd-row"><div><b>${cfg.folder ? '📁 ' + cfg.folder.replace(/[<>&]/g, '') : 'لسه مااخترتش فولدر'}</b><small>${t ? 'آخر نسخة: ' + t.toLocaleString('en-GB', { day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit' }) : 'مفيش نسخ لسه'}</small></div>
-      <button class="btn btn-outline btn-sm" id="gdPick">${cfg.folder ? 'تغيير الفولدر' : 'اختيار الفولدر'}</button>${cfg.folder ? '<button class="btn btn-primary btn-sm" id="gdNow">انسخ دلوقتي</button>' : ''}</div>
+      <button class="btn btn-outline btn-sm" id="gdPick">${cfg.folder ? 'تغيير الفولدر' : 'اختيار الفولدر'}</button>${cfg.folder ? '<button class="btn btn-primary btn-sm" id="gdNow">انسخ دلوقتي</button><button class="btn btn-outline btn-sm" id="gdRestore">⬇️ استرجع آخر نسخة</button>' : ''}</div>
       ${state === 'need' ? '<div class="gd-warn">المتصفح محتاج إذنك علشان يكتب في الفولدر — دوس «انسخ دلوقتي» واختار «سماح».</div>' : ''}${state === 'err' ? '<div class="gd-warn">النسخ فشل: ' + String(msg || '').replace(/[<>&]/g, '') + '</div>' : ''}
       <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="gdOn"${cfg.on ? ' checked' : ''}> نسخة تلقائية مرة كل يوم أول ما أفتح البرنامج</label>
       <label style="display:flex;gap:8px;align-items:center">احتفظ بآخر <input type="number" id="gdKeep" min="3" max="90" value="${cfg.keep}" style="width:70px;padding:4px 8px;border:1px solid #e2e6f0;border-radius:8px"> نسخة</label>
-      <p style="margin:0;font-size:12px;color:#8a90a8">اسم الملف: MiamiSales-backup-التاريخ.json — والاسترجاع من زرار «استيراد» المعتاد.</p></div>`;
+      <p style="margin:0;font-size:12px;color:#8a90a8">اسم الملف: MiamiSales-backup-التاريخ.json — والاسترجاع من «⬇️ استرجع آخر نسخة» أو زرار «استيراد».</p></div>`;
     document.getElementById('gdPick').onclick = async () => { try{ const h = await window.showDirectoryPicker({ id:'miami-backup', mode:'readwrite' }); await hPut(h); cfg.folder = h.name; save(); await run(true); toast('✅ اتعملت نسخة في فولدر درايف', 'success'); }catch(e){ if (e.name !== 'AbortError') toast('❌ ماقدرتش أفتح الفولدر: ' + e.message, 'error'); } };
     const nb = document.getElementById('gdNow'); if (nb) nb.onclick = async () => { nb.disabled = true; nb.textContent = 'جاري النسخ…'; toast((await run(true)) ? '✅ اتعملت نسخة في فولدر درايف' : '❌ النسخ ماتمش', 'info'); };
+    const rb = document.getElementById('gdRestore'); if (rb) rb.onclick = () => restoreLatest(rb);
     document.getElementById('gdOn').onchange = e => { cfg.on = e.target.checked; save(); };
     document.getElementById('gdKeep').onchange = e => { cfg.keep = Math.max(3, Math.min(90, parseInt(e.target.value) || 14)); save(); };
   }
