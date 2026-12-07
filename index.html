@@ -1080,7 +1080,7 @@ const ACT_MAX = 1000;
 const ACT_BULK = 40;
 const ACT_KEYS = { invoices: 'inv', payments: 'pay', discounts: 'disc', clients: 'client', commissions: 'comm' };
 const ACT_KIND = { inv: 'فاتورة', pay: 'دفعة', disc: 'خصم', client: 'عميل', comm: 'عمولة' };
-const ACT_ACT = { add: ['إضافة', 'success'], edit: ['تعديل', 'warning'], del: ['حذف', 'danger'], bulk: ['تغيير جماعي', 'info'] };
+const ACT_ACT = { add: ['إضافة', 'success'], edit: ['تعديل', 'warning'], del: ['حذف', 'danger'], bulk: ['تغيير جماعي', 'info'], restore: ['استرجاع نسخة', 'danger'] };
 let ACT_SNAP = null;
 const ACT_PREV_SEEN = (() => { try { return localStorage.getItem('miami_act_last_seen') || ''; } catch (e) { return ''; } })();
 window.actSeenFrom = ACT_PREV_SEEN;
@@ -1173,6 +1173,7 @@ function actTrack() {
         });
         Object.keys(b).forEach(id => { if (!a[id]) out.push(actEntry('del', k, b[id].o)); });
       });
+      if (out.length) { DB[sid]._mod = actNowIso(); DB._mod = DB[sid]._mod; }
       if (out.length > ACT_BULK) {
         const cnt = {}; out.forEach(e => { cnt[e.k] = (cnt[e.k] || 0) + 1; });
         const note = Object.keys(cnt).map(k => cnt[k] + ' ' + ACT_KIND[k]).join(' · ');
@@ -1206,6 +1207,85 @@ function actSetDeviceName() {
 }
 function actEsc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
+/* ════════════════════════════════════════════════════
+🛡️ حماية الاسترجاع - منع استرجاع نسخة أقدم إلا بتأكيد
+════════════════════════════════════════════════════ */
+const VER_WORD = 'استرجاع';
+function verSecInfo(sec) {
+  const r = { ts: (sec && sec._mod) || '', inv: 0, pay: 0, disc: 0, client: 0 };
+  if (!sec || typeof sec !== 'object') return r;
+  const up = o => { const t = o && (o.updatedAt || (o.date ? o.date + 'T00:00:00' : '')); if (t && !isNaN(new Date(t)) && new Date(t).toISOString() > r.ts) r.ts = new Date(t).toISOString(); };
+  [['invoices', 'inv'], ['payments', 'pay'], ['discounts', 'disc'], ['clients', 'client']].forEach(([key, k]) => {
+    (sec[key] || []).forEach(o => { up(o); if (o && !o.deleted) r[k]++; });
+  });
+  return r;
+}
+function verDbInfo(db) {
+  const t = { ts: '', inv: 0, pay: 0, disc: 0, client: 0 };
+  Object.keys(db || {}).forEach(sid => {
+    if (sid[0] === '_' || !db[sid] || !Array.isArray(db[sid].clients)) return;
+    const i = verSecInfo(db[sid]); ['inv', 'pay', 'disc', 'client'].forEach(k => t[k] += i[k]); if (i.ts > t.ts) t.ts = i.ts;
+  });
+  if (db && db._mod && db._mod > t.ts) t.ts = db._mod;
+  return t;
+}
+function verIsOlder(cand, cur) {
+  return (cand.ts && cur.ts && cand.ts < cur.ts) || ['inv', 'pay', 'disc', 'client'].some(k => cand[k] < cur[k]);
+}
+function verFmt(ts) { return ts ? new Date(ts).toLocaleString('ar-EG', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'غير معروف'; }
+function verLines(label, cand, cur) {
+  const d = k => { const x = cand[k] - cur[k]; return x === 0 ? '' : ' (' + (x > 0 ? '+' : '') + x + ')'; };
+  return label + '\n' +
+    '  آخر تعديل: الحالية ' + verFmt(cur.ts) + ' ← المسترجعة ' + verFmt(cand.ts) + '\n' +
+    '  فواتير ' + cur.inv + ' ← ' + cand.inv + d('inv') + ' · دفعات ' + cur.pay + ' ← ' + cand.pay + d('pay') +
+    ' · خصومات ' + cur.disc + ' ← ' + cand.disc + d('disc') + ' · عملاء ' + cur.client + ' ← ' + cand.client + d('client');
+}
+// تأكيد: لو أقدم → لازم يكتب الكلمة · لو مش أقدم → confirm عادي
+function verAsk(source, older, detail) {
+  if (!older) return confirm('هل تريد ' + source + '؟\n\nسيتم استبدال البيانات الحالية.\n\n' + detail);
+  const ans = prompt('🛑 تحذير: النسخة دي أقدم من اللي عندك أو فيها سجلات أقل!\n\n' + source + '\n\n' + detail +
+    '\n\nلو كملت هتضيع أي حاجة اتسجلت بعدها (هتتاخد نسخة من الحالية قبل الاستبدال).\nاكتب «' + VER_WORD + '» للتأكيد:');
+  if (ans === null) return false;
+  if (ans.trim() !== VER_WORD) { toast('❌ اتلغى — الكلمة مش مطابقة', 'error'); return false; }
+  return true;
+}
+// نسخة أمان من الحالة الحالية قبل الاستبدال: localStorage + تنزيل ملف
+function verSafetyBackup(source) {
+  try {
+    const data = JSON.stringify(DB, (k, v) => (k === 'image' && typeof v === 'string' && v.startsWith('data:')) ? '§IMG§' : v);
+    try { localStorage.setItem('miami_pre_restore', JSON.stringify({ ts: new Date().toISOString(), source, data })); } catch (e) {}
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
+    a.download = 'miami-before-restore-' + localDateStr() + '-' + Date.now().toString().slice(-6) + '.json';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  } catch (e) { console.warn('safety backup:', e); }
+}
+// السجل ميضيعش مع الاسترجاع: نحتفظ بسجل الحالة الحالية ونضمه للنسخة الجديدة
+function verKeepActivity() { const o = {}; Object.keys(DB).forEach(sid => { if (DB[sid] && Array.isArray(DB[sid].activity)) o[sid] = DB[sid].activity.slice(); }); return o; }
+function verRestoreActivity(kept) { Object.keys(kept || {}).forEach(sid => { if (DB[sid] && typeof DB[sid] === 'object') actMerge(DB[sid], { activity: kept[sid] }); }); }
+function verLogRestore(source, cand, older) {
+  Object.keys(DB).forEach(sid => {
+    const sec = DB[sid]; if (sid[0] === '_' || !sec || !Array.isArray(sec.clients)) return;
+    actPush(sec, [{ id: 'act_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), ts: actNowIso(), a: 'restore', k: '', rid: '', num: '',
+      cid: '', nm: '', ds: source + ' — تاريخ النسخة ' + verFmt(cand.ts) + (older ? ' (أقدم)' : ''), amt: null, old: null, dev: actDevice() }]);
+  });
+}
+// يستخدم قبل استبدال DB بالكامل (استعادة نسخة / استيراد ملف)
+function verGuardReplace(newDb, source) {
+  const cur = verDbInfo(DB), cand = verDbInfo(newDb), older = verIsOlder(cand, cur);
+  if (!verAsk(source, older, verLines('الإجمالي:', cand, cur))) return false;
+  verSafetyBackup(source);
+  window._verPending = { source, cand, older, kept: verKeepActivity() };
+  return true;
+}
+// بعد ما الـ DB الجديد يتحط: نسجل في السجل ونبدأ مقارنة جديدة
+function verAfterReplace() {
+  const p = window._verPending; window._verPending = null;
+  if (p) verRestoreActivity(p.kept);
+  actSnapReset();
+  if (p) verLogRestore(p.source, p.cand, p.older);
+}
+
 function renderActivityTab() {
   const sec = DB[currentSection], s = SECTIONS[currentSection];
   const f = window.actFilter || (window.actFilter = { a: '', k: '', q: '', onlyNew: false });
@@ -1220,7 +1300,7 @@ function renderActivityTab() {
   const rows = shown.map(e => {
     const isNew = !e.ap && from && e.ts > from;
     const act = ACT_ACT[e.a] || [e.a, 'neutral'];
-    const item = e.a === 'bulk' ? actEsc(e.ds) : (ACT_KIND[e.k] || '') + (e.num ? ' #' + actEsc(e.num) : '') + (e.ds ? ' — ' + actEsc(e.ds) : '');
+    const item = (e.a === 'bulk' || e.a === 'restore') ? actEsc(e.ds) : (ACT_KIND[e.k] || '') + (e.num ? ' #' + actEsc(e.num) : '') + (e.ds ? ' — ' + actEsc(e.ds) : '');
     const amt = e.amt == null ? '—' : (e.old != null && e.old !== e.amt
       ? `<span style="text-decoration:line-through;color:var(--gray-500)">${fmtNum(e.old)}</span> ← <strong>${fmtNum(e.amt)}</strong>`
       : `<strong>${fmtNum(e.amt)}</strong>`) + (e.k === 'comm' ? '' : ' ' + s.curSymbol);
@@ -1233,7 +1313,7 @@ function renderActivityTab() {
       <td style="white-space:nowrap">${isNew ? '<span class="badge badge-danger">جديد</span> ' : ''}${fmtTs(e.ts)}${e.ap ? ' <span class="badge badge-neutral" title="من البيانات القديمة — الوقت = آخر تعديل">قديم تقريبي</span>' : ''}</td>
       <td><span class="badge badge-${act[1]}">${act[0]}${e.n ? ' (' + e.n + ')' : ''}</span></td>
       <td>${item}</td>
-      <td>${e.a === 'bulk' ? '—' : actEsc(nameOf(e))}</td>
+      <td>${(e.a === 'bulk' || e.a === 'restore') ? '—' : actEsc(nameOf(e))}</td>
       <td>${amt}</td>
       <td style="font-size:12px;color:var(--gray-500)">${actEsc(e.dev || '—')}</td>
       <td>${btn}</td>
@@ -1438,10 +1518,12 @@ function restoreSnap(i) {
 const snaps = JSON.parse(localStorage.getItem('jalabiya_snaps') || '[]');
 if (!snaps[i]) return;
 
-if (!confirm('⚠️ هل أنت متأكد من استعادة هذه النسخة؟\n\nسيتم استبدال البيانات الحالية بالكامل!\n\nالنسخة: ' + snaps[i].date)) return;
+let _snapDb; try { _snapDb = JSON.parse(snaps[i].data); } catch (ex) { toast('❌ النسخة تالفة', 'error'); return; }
+if (!verGuardReplace(_snapDb, 'استعادة النسخة الاحتياطية بتاريخ ' + snaps[i].date)) return;
 
 try {
-DB = JSON.parse(snaps[i].data);
+DB = _snapDb;
+verAfterReplace();
 // إعادة تحميل الصور من IndexedDB بعد الاستعادة
 _loadImagesFromIDB(() => {
   saveDB();
@@ -1495,8 +1577,9 @@ const r = new FileReader();
 r.onload = ev => {
 try {
 const imported = JSON.parse(ev.target.result);
-if (!confirm('⚠️ هل تريد استبدال البيانات الحالية بالملف المستورد؟')) return;
+if (!verGuardReplace(imported, 'استيراد الملف ' + file.name)) return;
 DB = imported;
+verAfterReplace();
 saveDB();
 renderPage();
 toast('✅ تم استيراد البيانات بنجاح', 'success');
@@ -4471,9 +4554,30 @@ async function syncPull(showToast = true, forcePull = false) {
 
     if (parsed.data) {
       let merged = false;
+      let _verCand = null, _verOlder = false, _verKept = null;
 
       // ══ وضع المستقبل: المرسل هو المرجع — استبدال مباشر بدون مقارنة ══
       if (SYNC.mode === 'receiver' || forcePull) {
+        // 🛡️ المرسل (أو وضع الاتنين) مبيسحبش قسري إلا بعد تأكيد
+        if (SYNC.mode !== 'receiver') {
+          const lines = []; const tot = { c: { ts: '', inv: 0, pay: 0, disc: 0, client: 0 } };
+          Object.keys(parsed.data).forEach(sid => {
+            const remote = parsed.data[sid];
+            if (sid.startsWith('_') || !remote || typeof remote !== 'object' || !Array.isArray(remote.clients)) return;
+            const cand = verSecInfo(remote), cur = verSecInfo(DB[sid]), o = verIsOlder(cand, cur);
+            if (o) _verOlder = true;
+            ['inv', 'pay', 'disc', 'client'].forEach(k => tot.c[k] += cand[k]); if (cand.ts > tot.c.ts) tot.c.ts = cand.ts;
+            lines.push((o ? '⚠️ ' : '✓ ') + verLines((SECTIONS[sid] && SECTIONS[sid].name) || sid, cand, cur));
+          });
+          _verCand = tot.c;
+          if (!verAsk('السحب القسري من الـ Gist على جهاز «' + (SYNC.mode === 'sender' ? 'مرسل' : 'الاتنين') + '»', _verOlder, lines.join('\n\n'))) {
+            syncUpdateBar('ok', 'السحب اتلغى');
+            if (showToast) toast('السحب القسري اتلغى — مفيش حاجة اتغيرت', 'info');
+            return;
+          }
+          verSafetyBackup('قبل السحب القسري');
+          _verKept = verKeepActivity();
+        }
         Object.keys(parsed.data).forEach(sid => {
           if (sid.startsWith('_')) return;
           const remote = parsed.data[sid];
@@ -4555,7 +4659,9 @@ async function syncPull(showToast = true, forcePull = false) {
       // دائماً احفظ الـ timestamp حتى لو لم يتغير شيء
       DB._lastSyncTs = remoteTs;
       SYNC.lastPullHash = hash;
+      if (_verKept) verRestoreActivity(_verKept);
       actSnapReset();
+      if (_verCand) verLogRestore('سحب قسري من الـ Gist', _verCand, _verOlder);
       saveDB(); // حفظ _lastSyncTs دائماً
 
       if (merged) {
