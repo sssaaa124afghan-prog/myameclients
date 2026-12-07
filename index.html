@@ -6059,6 +6059,165 @@ function toggleZeroClients(){
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount); else mount();
 })();
 
+/* ===== شريط جانبي + اسم القسم فوق + حفظ مكانك في كل قسم + زرار رجوع ===== */
+(function(){
+  const VS_KEY = 'miami_view_state';
+  const MODALS = ['invoiceModal', 'paymentModal', 'discountModal', 'clientModal', 'factoryInvModal', 'bulkPaymentModal'];
+  const TAB_NAMES = { clients: 'الحسابات', invoices: 'الفواتير', payments: 'المدفوعات', discounts: 'الخصومات', statement: 'كشف الحساب', today: 'ملخص اليوم', commissions: 'العمولات', activity: 'سجل النشاط' };
+  let VS = (() => { try { return JSON.parse(localStorage.getItem(VS_KEY) || '{}') || {}; } catch (e) { return {}; } })();
+  const STASH = {}, PRISTINE = {};
+  let depth = 0, sideTimer = null;
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const persist = () => { try { localStorage.setItem(VS_KEY, JSON.stringify(VS)); } catch (e) {} };
+  const fields = () => [...document.querySelectorAll('#tabContent input, #tabContent select, #tabContent textarea')].filter(el => !/^(file|hidden|button|submit)$/.test(el.type));
+
+  // ── حفظ واسترجاع حالة القسم ──
+  function captureView(sid){
+    if (!sid) return;
+    VS[sid] = { tab: currentTab, scroll: window.scrollY,
+      inputs: fields().map(el => el.type === 'checkbox' ? el.checked : el.value),
+      win: { todayTabDate: window.todayTabDate, todayTabMode: window.todayTabMode, actFilter: window.actFilter ? Object.assign({}, window.actFilter) : null } };
+    persist();
+  }
+  function restoreInputs(st){
+    if (!st || !st.inputs) return;
+    st.inputs.forEach((v, i) => {
+      const el = fields()[i]; if (!el) return;
+      if (el.type === 'checkbox'){ if (el.checked !== v){ el.checked = v; el.dispatchEvent(new Event('change', { bubbles: true })); } }
+      else if (el.value !== v){ el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); }
+    });
+  }
+  function stashModals(sid){
+    const open = MODALS.filter(id => $(id) && $(id).classList.contains('show'));
+    if (!open.length){ delete STASH[sid]; return; }
+    STASH[sid] = { modals: open.map(id => { const node = $(id), fresh = PRISTINE[id].cloneNode(true); fresh.classList.remove('show'); node.replaceWith(fresh); return { id, node }; }),
+      vars: { editingClientId, editingInvoiceId, editingPaymentId, invItemsCount, _fiCommRowCount } };
+  }
+  function unstashModals(sid){
+    const s = STASH[sid]; if (!s) return; delete STASH[sid];
+    s.modals.forEach(({ id, node }) => { const live = $(id); if (live) live.replaceWith(node); });
+    ({ editingClientId, editingInvoiceId, editingPaymentId, invItemsCount, _fiCommRowCount } = s.vars);
+    toast('📝 رجعتلك المسودة اللي كنت شغال عليها', 'info', 2500);
+  }
+  function leave(){ if (currentSection){ captureView(currentSection); stashModals(currentSection); } }
+  function enter(sid, tab){
+    const st = VS[sid] || {};
+    currentSection = sid; currentTab = tab || st.tab || 'clients';
+    window.todayTabDate = st.win && st.win.todayTabDate || undefined;
+    window.todayTabMode = st.win && st.win.todayTabMode || undefined;
+    window.actFilter = st.win && st.win.actFilter ? Object.assign({}, st.win.actFilter) : undefined;
+    _renderSection();
+    if (!tab || tab === st.tab){ restoreInputs(st); requestAnimationFrame(() => window.scrollTo(0, st.scroll || 0)); }
+    unstashModals(sid);
+  }
+
+  // ── التنقل + التاريخ (زرار الرجوع) ──
+  const _renderSection = renderSection, _renderDashboard = renderDashboard, _switchTab = switchTab, _renderPage = renderPage;
+  function go(state, fromPop){
+    const sid = state && state.s || null, tab = state && state.t || null;
+    if (!fromPop && sid === currentSection && (!sid || !tab || tab === currentTab)){ nkSide(false); return; }
+    if (sid === currentSection && sid){
+      if (tab && tab !== currentTab) _switchTab(tab);
+    } else {
+      leave();
+      if (!sid){ currentSection = null; _renderDashboard(); window.scrollTo(0, 0); }
+      else enter(sid, fromPop ? tab : null);
+    }
+    if (fromPop) depth = Math.max(0, depth - 1);
+    else { history.pushState({ nk: 1, s: currentSection, t: currentSection ? currentTab : null }, ''); depth++; }
+    refresh();
+  }
+  window.openSection = openSection = sid => go({ s: sid });
+  window.goHome = goHome = () => go({ s: null });
+  window.switchTab = switchTab = tab => { if (tab === currentTab) return; go({ s: currentSection, t: tab }); };
+  window.renderSection = renderSection = function(){ _renderSection.apply(this, arguments); refresh(); };
+  window.renderDashboard = renderDashboard = function(){ _renderDashboard.apply(this, arguments); refresh(); };
+  // إعادة الرسم (بعد مزامنة / حفظ) متضيعش البحث ولا السكرول
+  window.renderPage = renderPage = function(){
+    if (!currentSection) return renderDashboard();
+    captureView(currentSection); const st = VS[currentSection], y = window.scrollY;
+    _renderSection(); restoreInputs(st); window.scrollTo(0, y); refresh();
+  };
+  window.addEventListener('popstate', e => { if (e.state && e.state.nk) go(e.state, true); else if (currentSection) go({ s: null }, true); });
+  window.nkBack = () => { if (depth > 0) history.back(); else if (currentSection) goHome(); };
+  window.addEventListener('pagehide', () => { if (currentSection) captureView(currentSection); });
+
+  // ── الشريط الجانبي + العنوان ──
+  function sideHtml(){
+    const item = (sid, name, icon, color, sub) => `<button class="nk-side-item${currentSection === sid ? ' active' : ''}" onclick="${sid ? `openSection('${sid}')` : 'goHome()'};nkSide(false)">
+      <span class="nk-side-ic" style="background:${color}"><i class="fa ${icon}"></i></span><span class="nk-side-tx"><b>${esc(name)}</b>${sub ? `<small>${sub}</small>` : ''}</span></button>`;
+    let h = item(null, 'الرئيسية', 'fa-house', '#1c2046', '');
+    Object.keys(SECTIONS).forEach(sid => {
+      const s = SECTIONS[sid]; let sub = '';
+      try { if (DB[sid]) { const st = getSectionStats(sid); sub = fmtNum(st.totalOwed, 0) + ' ' + s.curSymbol + ' · ' + st.totalClients + (s.type === 'supplier' ? ' حساب' : ' عميل'); } } catch (e) {}
+      h += item(sid, s.name, s.icon, s.color, sub);
+    });
+    return h;
+  }
+  function refresh(){
+    const side = $('nkSide'); if (side) side.innerHTML = '<div class="nk-side-h">الأقسام</div>' + sideHtml();
+    const cr = $('nkCrumb');
+    if (cr) cr.innerHTML = currentSection && SECTIONS[currentSection]
+      ? `<span class="nk-sep">←</span><b>${esc(SECTIONS[currentSection].name)}</b><span class="nk-sep">←</span><span>${esc(TAB_NAMES[currentTab] || '')}</span>` : '';
+    document.body.classList.toggle('nk-in-sec', !!currentSection);
+    const bb = $('nkBackBtn'); if (bb) bb.disabled = !currentSection && depth === 0;
+  }
+  window.nkSide = open => document.body.classList.toggle('nk-side-open', open === undefined ? !document.body.classList.contains('nk-side-open') : !!open);
+  const _saveDB = saveDB;
+  window.saveDB = saveDB = function(){ const r = _saveDB.apply(this, arguments); clearTimeout(sideTimer); sideTimer = setTimeout(refresh, 900); return r; };
+
+  function boot(){
+    MODALS.forEach(id => { const el = $(id); if (el) PRISTINE[id] = el.cloneNode(true); });
+    const css = document.createElement('style');
+    css.textContent = `
+#nkSide{position:fixed;top:var(--nk-top,64px);right:0;bottom:0;width:236px;background:#fff;border-left:1px solid #e6e8f0;overflow-y:auto;z-index:950;padding:12px 10px;display:flex;flex-direction:column;gap:6px;transition:transform .2s ease}
+.nk-side-h{font-size:12px;color:#8a90a8;font-weight:700;padding:2px 8px 6px}
+.nk-side-item{display:flex;align-items:center;gap:10px;width:100%;text-align:right;background:none;border:1px solid transparent;border-radius:12px;padding:8px;cursor:pointer;font-family:inherit;color:#1c2046}
+.nk-side-item:hover{background:#f3f4fa}
+.nk-side-item.active{background:#efeaff;border-color:#d9cffd}
+.nk-side-ic{width:34px;height:34px;flex:0 0 34px;border-radius:10px;display:grid;place-items:center;color:#fff;font-size:14px}
+.nk-side-tx{display:flex;flex-direction:column;min-width:0}
+.nk-side-tx b{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nk-side-tx small{font-size:11px;color:#8a90a8;direction:rtl}
+#nkCrumb{display:inline-flex;align-items:center;gap:8px;font-family:"IBM Plex Sans Arabic",sans-serif;font-size:15px;font-weight:600;color:#fde68a}
+#nkCrumb b{color:#fff}
+.nk-sep{opacity:.6}
+.nk-hbtn{background:rgba(255,255,255,.1);color:#fff;border:1px solid rgba(255,255,255,.22);border-radius:10px;height:34px;padding:0 10px;cursor:pointer;font-family:inherit;font-size:13px;display:inline-flex;align-items:center;gap:6px}
+.app-header h1 .nk-hbtn .fa{width:auto;height:auto;background:none;color:inherit;font-size:13px;border-radius:0;display:inline}
+.nk-hbtn:disabled{opacity:.35;cursor:default}
+#nkMenuBtn{display:none}
+#nkShade{display:none}
+@media(min-width:1024px){.main{max-width:none!important;padding-right:calc(236px + 24px)!important}}
+@media(max-width:1023px){
+ #nkSide{transform:translateX(100%);box-shadow:-10px 0 30px rgba(0,0,0,.15)}
+ body.nk-side-open #nkSide{transform:none}
+ body.nk-side-open #nkShade{display:block;position:fixed;inset:var(--nk-top,64px) 0 0 0;background:rgba(15,18,40,.35);z-index:940}
+ #nkMenuBtn{display:inline-flex}
+ body.nk-in-sec .nk-title{display:none}
+ #nkCrumb{font-size:13px}
+}
+@media print{#nkSide,#nkShade,.nk-hbtn{display:none!important}.main{padding-right:0!important}}`;
+    document.head.appendChild(css);
+    const side = document.createElement('aside'); side.id = 'nkSide'; document.body.appendChild(side);
+    const shade = document.createElement('div'); shade.id = 'nkShade'; shade.onclick = () => nkSide(false); document.body.appendChild(shade);
+    const h1 = document.querySelector('.app-header h1');
+    if (h1 && !$('nkCrumb')){
+      const tnodes = [...h1.childNodes].filter(n => n.nodeType === 3 && n.textContent.trim());
+      tnodes.forEach(n => { const sp = document.createElement('span'); sp.className = 'nk-title'; sp.textContent = n.textContent.trim(); n.replaceWith(sp); });
+      h1.insertAdjacentHTML('afterbegin', '<button class="nk-hbtn" id="nkMenuBtn" type="button" onclick="nkSide()" title="الأقسام"><i class="fa fa-bars"></i></button><button class="nk-hbtn" id="nkBackBtn" type="button" onclick="nkBack()" title="رجوع للصفحة السابقة"><i class="fa fa-arrow-right"></i> رجوع</button>');
+      h1.insertAdjacentHTML('beforeend', '<span id="nkCrumb"></span>');
+    }
+    const hdr = document.querySelector('.app-header');
+    const setTop = () => { if (hdr) document.documentElement.style.setProperty('--nk-top', hdr.getBoundingClientRect().bottom + 'px'); };
+    setTop(); window.addEventListener('resize', setTop); window.addEventListener('scroll', setTop, { passive: true });
+    if (hdr && window.ResizeObserver) new ResizeObserver(setTop).observe(hdr);
+    history.replaceState({ nk: 1, s: currentSection, t: currentSection ? currentTab : null }, '');
+    refresh();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(boot, 0)); else boot();
+})();
+
 /* ===== header "more" menu + mobile + safe text ===== */
 (function(){
   const MOVE = /^(JSON|النسخ|تنظيف|قفل|استيراد|تصدير Excel|استيراد Excel|Excel)/;
