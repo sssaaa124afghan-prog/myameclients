@@ -2189,7 +2189,7 @@ const tabs = [
 {id:'statement', icon:'fa-file-lines', label:'كشف الحساب'},
 ...(isSupplier
   ? [{id:'commissions', icon:'fa-percent', label:'العمولات'}]
-  : [{id:'today', icon:'fa-calendar-day', label:'ملخص اليوم'}]),
+  : [{id:'today', icon:'fa-calendar-day', label:'ملخص اليوم'}, {id:'totals', icon:'fa-chart-line', label:'حركة الإجمالي'}]),
 {id:'activity', icon:'fa-clock-rotate-left', label:'سجل النشاط' + (actNewCount(currentSection) ? ` <span class="badge badge-danger" style="margin-inline-start:4px">${actNewCount(currentSection)}</span>` : '')},
 ];
 
@@ -2240,6 +2240,7 @@ statement: renderStatementTab,
 today: renderTodayTab,
 commissions: renderCommissionsTab,
 activity: renderActivityTab,
+totals: renderTotalsLedgerTab,
 };
 (tabs[currentTab] || renderClientsTab)();
 }
@@ -6003,6 +6004,152 @@ window.openQuickInvModal = openQuickInvModal;
 window.qiAddRow = qiAddRow;
 window.qiRecalc = qiRecalc;
 window.saveQuickInvoices = saveQuickInvoices;
+/* ═══════════════════════════════════════════════
+   📈 حركة الإجمالي — كل حركات العملاء بالتاريخ + إجمالي العملاء بعد كل حركة + مراجعة من آخر رقم صحيح
+═══════════════════════════════════════════════ */
+function tlR2(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+function tlCheckpoints(sid) { try { return (JSON.parse(localStorage.getItem('miami_checkpoints') || '{}')[sid]) || []; } catch (e) { return []; } }
+function tlSaveCheckpoints(sid, list) {
+  try { const all = JSON.parse(localStorage.getItem('miami_checkpoints') || '{}'); all[sid] = list; localStorage.setItem('miami_checkpoints', JSON.stringify(all)); } catch (e) { toast('⚠ تعذر الحفظ على الجهاز', 'error'); }
+}
+function tlMovements(sid) {
+  const sec = DB[sid], ids = new Set(sec.clients.map(c => c.id)), out = [];
+  (sec.invoices || []).forEach(x => { if (!x.deleted && ids.has(x.clientId)) out.push({ date: x.date, t: 'inv', cid: x.clientId, num: x.num, amt: Number(x.total || 0), note: x.notes || '' }); });
+  (sec.payments || []).forEach(x => { if (!x.deleted && ids.has(x.clientId)) out.push({ date: x.date, t: 'pay', cid: x.clientId, num: '', amt: -Number(x.amount || 0), note: (x.method || '') + (x.notes ? ' — ' + x.notes : '') }); });
+  (sec.discounts || []).forEach(x => { if (!x.deleted && ids.has(x.clientId)) out.push({ date: x.date, t: 'disc', cid: x.clientId, num: '', amt: -Number(x.amount || 0), note: x.reason || '' }); });
+  const ord = { inv: 0, pay: 1, disc: 2 };
+  out.sort((a, b) => (a.date || '').localeCompare(b.date || '') || ord[a.t] - ord[b.t] || (Number(a.num) || 0) - (Number(b.num) || 0));
+  return out;
+}
+function tlOpening(sid) { return tlR2(DB[sid].clients.reduce((a, c) => a + Number(c.balance || 0), 0)); }
+function tlTotalAt(sid, date) { return tlR2(tlOpening(sid) + tlMovements(sid).filter(m => m.date <= date).reduce((a, m) => a + m.amt, 0)); }
+function tlSuspects(sid, date) {
+  const sec = DB[sid], cut = new Date(date + 'T23:59:59').getTime();
+  const coll = { inv: 'invoices', pay: 'payments', disc: 'discounts' };
+  const out = [];
+  (sec.activity || []).forEach(e => {
+    if (!e.ts || new Date(e.ts).getTime() <= cut) return;
+    if (e.k === 'client') { if (e.a !== 'add') out.push({ e, rdate: '—', eff: null }); return; }
+    if (!coll[e.k]) return;
+    const rec = (sec[coll[e.k]] || []).find(x => x.id === e.rid);
+    const rdate = rec ? rec.date : '';
+    if (!rdate || rdate > date) return;
+    const sign = e.k === 'inv' ? 1 : -1, a = Number(e.amt || 0), o = Number(e.old || 0);
+    const eff = e.a === 'add' ? sign * a : e.a === 'del' ? -sign * a : e.a === 'restore' ? sign * a : e.a === 'edit' ? sign * (a - o) : null;
+    out.push({ e, rdate, eff: eff === null ? null : tlR2(eff) });
+  });
+  return out.sort((x, y) => (x.e.ts < y.e.ts ? -1 : 1));
+}
+function renderTotalsLedgerTab() {
+  const sid = currentSection, sec = DB[sid], s = SECTIONS[sid], cur = s.curSymbol || '';
+  const f = window.tlFilter || (window.tlFilter = { from: today().slice(0, 8) + '01', to: today(), q: '' });
+  const nameOf = id => (sec.clients.find(c => c.id === id) || {}).name || '—';
+  const T = { inv: ['فاتورة', 'info'], pay: ['دفعة', 'success'], disc: ['خصم', 'warning'] };
+  const all = tlMovements(sid), opening = tlOpening(sid);
+  let run = tlR2(opening + all.filter(m => m.date < f.from).reduce((a, m) => a + m.amt, 0));
+  const startTotal = run;
+  const inRange = all.filter(m => m.date >= f.from && m.date <= f.to);
+  const q = (f.q || '').trim().toLowerCase();
+  let rows = '', lastDate = null, dayIn = 0, dayOut = 0, shown = 0, sumIn = 0, sumOut = 0;
+  const dayRow = () => `<tr style="background:#eef2ff;font-weight:800"><td colspan="4">إجمالي آخر يوم ${lastDate} <span style="font-weight:600;color:var(--gray-500);font-size:12px">(+${fmtNum(dayIn)} / −${fmtNum(dayOut)})</span></td><td></td><td style="color:#3730a3">${fmtNum(run)} ${cur}</td></tr>`;
+  inRange.forEach(m => {
+    if (lastDate && m.date !== lastDate) { rows += dayRow(); dayIn = 0; dayOut = 0; }
+    lastDate = m.date;
+    run = tlR2(run + m.amt);
+    if (m.amt >= 0) { dayIn += m.amt; sumIn += m.amt; } else { dayOut -= m.amt; sumOut -= m.amt; }
+    const nm = nameOf(m.cid);
+    if (q && !(nm + ' ' + m.num + ' ' + m.note).toLowerCase().includes(q)) return;
+    shown++;
+    rows += `<tr><td>${m.date}</td><td><span class="badge badge-${T[m.t][1]}">${T[m.t][0]}</span>${m.num ? ' #' + m.num : ''}</td>
+      <td><a href="#" onclick="viewClientStatement('${m.cid}');return false">${nm}</a></td>
+      <td style="font-size:12px;color:var(--gray-500);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${String(m.note).replace(/"/g, '')}">${m.note || ''}</td>
+      <td style="font-weight:700;color:${m.amt >= 0 ? 'var(--danger)' : 'var(--success)'}">${m.amt >= 0 ? '+' : '−'}${fmtNum(Math.abs(m.amt))}</td>
+      <td style="font-weight:700">${fmtNum(run)}</td></tr>`;
+  });
+  if (lastDate) rows += dayRow();
+  const endTotal = run;
+  const liveTotal = tlR2(sec.clients.reduce((a, c) => a + getClientBalance(sid, c.id), 0));
+
+  const cps = tlCheckpoints(sid).slice().sort((a, b) => b.date.localeCompare(a.date));
+  const cp = window.tlActiveCp || cps[0] || null;
+  let cpHtml = '';
+  if (cp) {
+    const calc = tlTotalAt(sid, cp.date), diff = tlR2(calc - cp.amount), sus = tlSuspects(sid, cp.date);
+    const effSum = tlR2(sus.reduce((a, x) => a + (x.eff || 0), 0));
+    const A = { add: 'إضافة', edit: 'تعديل', del: 'حذف', restore: 'استرجاع', bulk: 'تغيير جماعي' }, K = { inv: 'فاتورة', pay: 'دفعة', disc: 'خصم', client: 'عميل' };
+    cpHtml = `<div style="margin-top:12px;padding:12px 14px;border-radius:var(--radius);border:1.5px solid ${diff ? '#fca5a5' : '#86efac'};background:${diff ? '#fef2f2' : '#f0fdf4'}">
+      <div style="display:flex;gap:18px;flex-wrap:wrap;font-weight:700;font-size:13px">
+        <span>الرقم الصحيح يوم ${cp.date}: ${fmtNum(cp.amount)} ${cur}</span>
+        <span>المحسوب دلوقتي لنفس اليوم: ${fmtNum(calc)} ${cur}</span>
+        <span style="color:${diff ? 'var(--danger)' : 'var(--success)'}">الفرق: ${diff ? (diff > 0 ? '+' : '−') + fmtNum(Math.abs(diff)) : '✓ مطابق'}</span>
+      </div>
+      ${sus.length ? `<div style="margin-top:10px;font-size:12.5px;font-weight:700">تغييرات اتعملت بعد ${cp.date} على حركات تاريخها ${cp.date} أو قبله (${sus.length}) — مجموع تأثيرها على الرقم: ${effSum > 0 ? '+' : effSum < 0 ? '−' : ''}${fmtNum(Math.abs(effSum))}</div>
+      <div class="tbl-wrap" style="margin-top:6px"><table><thead><tr><th>وقت التغيير</th><th>العملية</th><th>النوع</th><th>العميل</th><th>رقم</th><th>تاريخ الحركة</th><th>المبلغ</th><th>التأثير</th><th>الجهاز</th></tr></thead><tbody>
+      ${sus.map(x => { const e = x.e; return `<tr><td style="font-size:12px">${new Date(e.ts).toLocaleString('en-GB')}</td><td>${A[e.a] || e.a}</td><td>${K[e.k] || e.k}</td><td>${e.nm || nameOf(e.cid)}</td><td>${e.num || ''}</td><td>${x.rdate}</td><td>${e.amt === null || e.amt === undefined ? '—' : fmtNum(e.amt)}${e.a === 'edit' && e.old !== null && e.old !== undefined ? ' <span style="color:var(--gray-500);font-size:11px">(كان ' + fmtNum(e.old) + ')</span>' : ''}</td><td style="font-weight:700">${x.eff === null ? 'راجع يدوي' : (x.eff > 0 ? '+' : x.eff < 0 ? '−' : '') + fmtNum(Math.abs(x.eff))}</td><td style="font-size:11px">${e.dev || ''}</td></tr>`; }).join('')}
+      </tbody></table></div>` : `<div style="margin-top:8px;font-size:12.5px;color:var(--gray-600)">${diff ? 'مفيش تغييرات متسجلة في سجل النشاط تفسر الفرق — راجع الرصيد الافتتاحي للعملاء أو عملاء اتحذفوا.' : 'مفيش تغييرات بعد التاريخ ده على حركات قديمة.'}</div>`}
+    </div>`;
+  }
+
+  document.getElementById('tabContent').innerHTML = `
+<div class="card" style="padding:12px 16px">
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <label style="font-weight:700">من</label><input type="date" value="${f.from}" onchange="tlFilter.from=this.value;renderTotalsLedgerTab()" style="padding:6px 10px;border:1px solid #ccc;border-radius:8px">
+    <label style="font-weight:700">إلى</label><input type="date" value="${f.to}" onchange="tlFilter.to=this.value;renderTotalsLedgerTab()" style="padding:6px 10px;border:1px solid #ccc;border-radius:8px">
+    <input placeholder="بحث بالعميل أو الرقم..." value="${f.q || ''}" onchange="tlFilter.q=this.value;renderTotalsLedgerTab()" style="padding:6px 10px;border:1px solid #ccc;border-radius:8px;min-width:180px">
+    <button class="btn btn-xs btn-outline" onclick="exportTotalsLedger()"><i class="fa fa-file-excel"></i> Excel</button>
+  </div>
+  <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:12px;font-weight:700;font-size:13px">
+    <span>إجمالي العملاء أول الفترة: ${fmtNum(startTotal)} ${cur}</span>
+    <span style="color:var(--danger)">فواتير +${fmtNum(sumIn)}</span>
+    <span style="color:var(--success)">دفعات وخصومات −${fmtNum(sumOut)}</span>
+    <span style="color:#3730a3">إجمالي آخر الفترة: ${fmtNum(endTotal)} ${cur}</span>
+    <span style="color:var(--gray-500)">إجمالي العملاء الحالي: ${fmtNum(liveTotal)} ${cur}</span>
+  </div>
+</div>
+<div class="card" style="padding:12px 16px">
+  <div style="font-weight:800;margin-bottom:8px"><i class="fa fa-flag-checkered" style="color:#16a34a"></i> آخر رقم صحيح</div>
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <input type="date" id="tl_cp_date" value="${cp ? cp.date : today()}" style="padding:6px 10px;border:1px solid #ccc;border-radius:8px">
+    <input type="number" id="tl_cp_amt" step="0.01" placeholder="إجمالي العملاء الصحيح" value="${cp ? cp.amount : ''}" style="padding:6px 10px;border:1px solid #ccc;border-radius:8px;width:200px">
+    <button class="btn btn-xs btn-success" onclick="tlAddCheckpoint()"><i class="fa fa-check"></i> احفظ وراجع</button>
+    ${cps.length ? `<select onchange="window.tlActiveCp=tlCheckpoints(currentSection).find(c=>c.date===this.value)||null;renderTotalsLedgerTab()" style="padding:6px 10px;border:1px solid #ccc;border-radius:8px">${cps.map(c => `<option value="${c.date}" ${cp && cp.date === c.date ? 'selected' : ''}>${c.date} — ${fmtNum(c.amount)}</option>`).join('')}</select>` : ''}
+    ${cp ? `<button class="btn btn-xs btn-outline" onclick="tlFilter.from='${cp.date}';tlFilter.to=today();renderTotalsLedgerTab()"><i class="fa fa-filter"></i> اعرض الحركات من التاريخ ده</button>` : ''}
+  </div>
+  <div style="font-size:11.5px;color:var(--gray-500);margin-top:6px">الأرقام دي بتتحفظ على الجهاز ده بس.</div>
+  ${cpHtml}
+</div>
+<div class="card" style="padding:0;overflow:hidden">
+  <div class="tbl-wrap"><table>
+    <thead><tr><th>التاريخ</th><th>النوع</th><th>العميل</th><th>البيان</th><th>المبلغ</th><th>إجمالي العملاء بعدها</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="6" style="text-align:center;color:var(--gray-400);padding:24px">مفيش حركات في الفترة دي</td></tr>'}</tbody>
+  </table></div>
+</div>`;
+}
+function tlAddCheckpoint() {
+  const date = document.getElementById('tl_cp_date').value, amount = tlR2(document.getElementById('tl_cp_amt').value);
+  if (!date || !document.getElementById('tl_cp_amt').value) { toast('⚠ اكتب التاريخ والرقم', 'warning'); return; }
+  const list = tlCheckpoints(currentSection).filter(c => c.date !== date);
+  list.push({ date, amount, savedAt: new Date().toISOString() });
+  tlSaveCheckpoints(currentSection, list);
+  window.tlActiveCp = { date, amount };
+  renderTotalsLedgerTab();
+}
+function exportTotalsLedger() {
+  const sid = currentSection, sec = DB[sid], f = window.tlFilter, nameOf = id => (sec.clients.find(c => c.id === id) || {}).name || '';
+  const T = { inv: 'فاتورة', pay: 'دفعة', disc: 'خصم' }, all = tlMovements(sid);
+  let run = tlR2(tlOpening(sid) + all.filter(m => m.date < f.from).reduce((a, m) => a + m.amt, 0));
+  const aoa = [['التاريخ', 'النوع', 'رقم', 'العميل', 'البيان', 'المبلغ', 'إجمالي العملاء بعدها'], [f.from, 'إجمالي أول الفترة', '', '', '', '', run]];
+  all.filter(m => m.date >= f.from && m.date <= f.to).forEach(m => { run = tlR2(run + m.amt); aoa.push([m.date, T[m.t], m.num || '', nameOf(m.cid), m.note, tlR2(m.amt), run]); });
+  const wb = XLSX.utils.book_new(), ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws['!cols'] = [{ wch: 12 }, { wch: 10 }, { wch: 8 }, { wch: 24 }, { wch: 50 }, { wch: 14 }, { wch: 18 }];
+  XLSX.utils.book_append_sheet(wb, ws, 'حركة الإجمالي');
+  XLSX.writeFile(wb, `حركة_الإجمالي_${SECTIONS[sid].name}_${f.from}_${f.to}.xlsx`.replace(/\s+/g, '_'));
+}
+window.renderTotalsLedgerTab = renderTotalsLedgerTab;
+window.tlAddCheckpoint = tlAddCheckpoint;
+window.tlCheckpoints = tlCheckpoints;
+window.exportTotalsLedger = exportTotalsLedger;
+
 
 window.openSyncModal = openSyncModal;
 window.syncPush = syncPush;
@@ -6250,7 +6397,7 @@ function toggleZeroClients(){
 (function(){
   const VS_KEY = 'miami_view_state';
   const MODALS = ['invoiceModal', 'paymentModal', 'discountModal', 'clientModal', 'factoryInvModal', 'bulkPaymentModal'];
-  const TAB_NAMES = { clients: 'الحسابات', invoices: 'الفواتير', payments: 'المدفوعات', discounts: 'الخصومات', statement: 'كشف الحساب', today: 'ملخص اليوم', commissions: 'العمولات', activity: 'سجل النشاط' };
+  const TAB_NAMES = { clients: 'الحسابات', invoices: 'الفواتير', payments: 'المدفوعات', discounts: 'الخصومات', statement: 'كشف الحساب', today: 'ملخص اليوم', commissions: 'العمولات', activity: 'سجل النشاط', totals: 'حركة الإجمالي' };
   let VS = (() => { try { return JSON.parse(localStorage.getItem(VS_KEY) || '{}') || {}; } catch (e) { return {}; } })();
   const STASH = {}, PRISTINE = {};
   let depth = 0, sideTimer = null;
