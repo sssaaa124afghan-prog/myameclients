@@ -1203,7 +1203,7 @@ function actTrack() {
         const k = ACT_KEYS[key], b = before[key] || {}, a = after[key] || {};
         Object.keys(a).forEach(id => {
           const cur = a[id].o, prev = b[id];
-          if (!prev) { out.push(actEntry(cur.deleted ? 'del' : 'add', k, cur)); return; }
+          if (!prev) { out.push(actEntry(cur.deleted ? 'del' : 'add', k, cur)); const real = (DB[sid][key] || []).find(x => x && x.id === id); if (real && !real._cAt) real._cAt = new Date().toISOString(); return; }
           if (prev.h === a[id].h) return;
           out.push(actEntry(cur.deleted && !prev.o.deleted ? 'del' : 'edit', k, cur, prev.o));
         });
@@ -6012,19 +6012,31 @@ function tlCheckpoints(sid) { try { return (JSON.parse(localStorage.getItem('mia
 function tlSaveCheckpoints(sid, list) {
   try { const all = JSON.parse(localStorage.getItem('miami_checkpoints') || '{}'); all[sid] = list; localStorage.setItem('miami_checkpoints', JSON.stringify(all)); } catch (e) { toast('⚠ تعذر الحفظ على الجهاز', 'error'); }
 }
+function tlEntryMap(sid) {
+  const m = {};
+  (DB[sid].activity || []).forEach(e => { if (e.a === 'add' && e.rid && !e.ap && (!m[e.rid] || e.ts < m[e.rid])) m[e.rid] = e.ts; });
+  return m;
+}
+function tlEntry(o, amap) {
+  if (o._cAt) return { d: localDateStr(o._cAt), ts: o._cAt, ok: true };
+  if (amap[o.id]) return { d: localDateStr(amap[o.id]), ts: amap[o.id], ok: true };
+  if (o.updatedAt) { const t = new Date(o.updatedAt).toISOString(); return { d: localDateStr(o.updatedAt), ts: t, ok: false }; }
+  return { d: o.date, ts: (o.date || '') + 'T12:00:00', ok: false };
+}
 function tlMovements(sid) {
-  const sec = DB[sid], ids = new Set(sec.clients.map(c => c.id)), out = [];
-  (sec.invoices || []).forEach(x => { if (!x.deleted && ids.has(x.clientId)) out.push({ date: x.date, t: 'inv', cid: x.clientId, num: x.num, amt: Number(x.total || 0), note: x.notes || '' }); });
-  (sec.payments || []).forEach(x => { if (!x.deleted && ids.has(x.clientId)) out.push({ date: x.date, t: 'pay', cid: x.clientId, num: '', amt: -Number(x.amount || 0), note: (x.method || '') + (x.notes ? ' — ' + x.notes : '') }); });
-  (sec.discounts || []).forEach(x => { if (!x.deleted && ids.has(x.clientId)) out.push({ date: x.date, t: 'disc', cid: x.clientId, num: '', amt: -Number(x.amount || 0), note: x.reason || '' }); });
+  const sec = DB[sid], ids = new Set(sec.clients.map(c => c.id)), out = [], amap = tlEntryMap(sid);
+  const byEntry = (window.tlFilter || {}).by !== 'doc';
+  (sec.invoices || []).forEach(x => { if (!x.deleted && ids.has(x.clientId)) { const en = tlEntry(x, amap); out.push({ date: byEntry ? en.d : x.date, doc: x.date, ent: en.d, entOk: en.ok, ts: byEntry ? en.ts : x.date, t: 'inv', cid: x.clientId, num: x.num, amt: Number(x.total || 0), note: x.notes || '' }); }; });
+  (sec.payments || []).forEach(x => { if (!x.deleted && ids.has(x.clientId)) { const en = tlEntry(x, amap); out.push({ date: byEntry ? en.d : x.date, doc: x.date, ent: en.d, entOk: en.ok, ts: byEntry ? en.ts : x.date, t: 'pay', cid: x.clientId, num: '', amt: -Number(x.amount || 0), note: (x.method || '') + (x.notes ? ' — ' + x.notes : '') }); }; });
+  (sec.discounts || []).forEach(x => { if (!x.deleted && ids.has(x.clientId)) { const en = tlEntry(x, amap); out.push({ date: byEntry ? en.d : x.date, doc: x.date, ent: en.d, entOk: en.ok, ts: byEntry ? en.ts : x.date, t: 'disc', cid: x.clientId, num: '', amt: -Number(x.amount || 0), note: x.reason || '' }); }; });
   const ord = { inv: 0, pay: 1, disc: 2 };
-  out.sort((a, b) => (a.date || '').localeCompare(b.date || '') || ord[a.t] - ord[b.t] || (Number(a.num) || 0) - (Number(b.num) || 0));
+  out.sort((a, b) => (a.date || '').localeCompare(b.date || '') || String(a.ts || '').localeCompare(String(b.ts || '')) || ord[a.t] - ord[b.t] || (Number(a.num) || 0) - (Number(b.num) || 0));
   return out;
 }
 function tlOpening(sid) { return tlR2(DB[sid].clients.reduce((a, c) => a + Number(c.balance || 0), 0)); }
 function tlTotalAt(sid, date) { return tlR2(tlOpening(sid) + tlMovements(sid).filter(m => m.date <= date).reduce((a, m) => a + m.amt, 0)); }
 function tlSuspects(sid, date) {
-  const sec = DB[sid], cut = new Date(date + 'T23:59:59').getTime();
+  const sec = DB[sid], cut = new Date(date + 'T23:59:59').getTime(), amap = tlEntryMap(sid), byEntry = (window.tlFilter || {}).by !== 'doc';
   const coll = { inv: 'invoices', pay: 'payments', disc: 'discounts' };
   const out = [];
   (sec.activity || []).forEach(e => {
@@ -6032,7 +6044,7 @@ function tlSuspects(sid, date) {
     if (e.k === 'client') { if (e.a !== 'add') out.push({ e, rdate: '—', eff: null }); return; }
     if (!coll[e.k]) return;
     const rec = (sec[coll[e.k]] || []).find(x => x.id === e.rid);
-    const rdate = rec ? rec.date : '';
+    const rdate = rec ? (byEntry ? tlEntry(rec, amap).d : rec.date) : '';
     if (!rdate || rdate > date) return;
     const sign = e.k === 'inv' ? 1 : -1, a = Number(e.amt || 0), o = Number(e.old || 0);
     const eff = e.a === 'add' ? sign * a : e.a === 'del' ? -sign * a : e.a === 'restore' ? sign * a : e.a === 'edit' ? sign * (a - o) : null;
@@ -6042,7 +6054,8 @@ function tlSuspects(sid, date) {
 }
 function renderTotalsLedgerTab() {
   const sid = currentSection, sec = DB[sid], s = SECTIONS[sid], cur = s.curSymbol || '';
-  const f = window.tlFilter || (window.tlFilter = { from: today().slice(0, 8) + '01', to: today(), q: '' });
+  const f = window.tlFilter || (window.tlFilter = { from: today().slice(0, 8) + '01', to: today(), q: '', by: 'entry' });
+  const byEntry = f.by !== 'doc';
   const nameOf = id => (sec.clients.find(c => c.id === id) || {}).name || '—';
   const T = { inv: ['فاتورة', 'info'], pay: ['دفعة', 'success'], disc: ['خصم', 'warning'] };
   const all = tlMovements(sid), opening = tlOpening(sid);
@@ -6051,7 +6064,7 @@ function renderTotalsLedgerTab() {
   const inRange = all.filter(m => m.date >= f.from && m.date <= f.to);
   const q = (f.q || '').trim().toLowerCase();
   let rows = '', lastDate = null, dayIn = 0, dayOut = 0, shown = 0, sumIn = 0, sumOut = 0;
-  const dayRow = () => `<tr style="background:#eef2ff;font-weight:800"><td colspan="4">إجمالي آخر يوم ${lastDate} <span style="font-weight:600;color:var(--gray-500);font-size:12px">(+${fmtNum(dayIn)} / −${fmtNum(dayOut)})</span></td><td></td><td style="color:#3730a3">${fmtNum(run)} ${cur}</td></tr>`;
+  const dayRow = () => `<tr style="background:#eef2ff;font-weight:800"><td colspan="5">إجمالي آخر يوم ${lastDate} <span style="font-weight:600;color:var(--gray-500);font-size:12px">(+${fmtNum(dayIn)} / −${fmtNum(dayOut)})</span></td><td></td><td style="color:#3730a3">${fmtNum(run)} ${cur}</td></tr>`;
   inRange.forEach(m => {
     if (lastDate && m.date !== lastDate) { rows += dayRow(); dayIn = 0; dayOut = 0; }
     lastDate = m.date;
@@ -6060,7 +6073,7 @@ function renderTotalsLedgerTab() {
     const nm = nameOf(m.cid);
     if (q && !(nm + ' ' + m.num + ' ' + m.note).toLowerCase().includes(q)) return;
     shown++;
-    rows += `<tr><td>${m.date}</td><td><span class="badge badge-${T[m.t][1]}">${T[m.t][0]}</span>${m.num ? ' #' + m.num : ''}</td>
+    rows += `<tr><td>${m.ent}${m.entOk ? '' : ' <span title="تاريخ تقريبي: آخر تعديل للحركة — مفيش تاريخ إضافة متسجل" style="color:#d97706;font-weight:800">≈</span>'}</td><td style="color:var(--gray-500);font-size:12.5px">${m.doc}</td><td><span class="badge badge-${T[m.t][1]}">${T[m.t][0]}</span>${m.num ? ' #' + m.num : ''}</td>
       <td><a href="#" onclick="viewClientStatement('${m.cid}');return false">${nm}</a></td>
       <td style="font-size:12px;color:var(--gray-500);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${String(m.note).replace(/"/g, '')}">${m.note || ''}</td>
       <td style="font-weight:700;color:${m.amt >= 0 ? 'var(--danger)' : 'var(--success)'}">${m.amt >= 0 ? '+' : '−'}${fmtNum(Math.abs(m.amt))}</td>
@@ -6084,7 +6097,7 @@ function renderTotalsLedgerTab() {
         <span style="color:${diff ? 'var(--danger)' : 'var(--success)'}">الفرق: ${diff ? (diff > 0 ? '+' : '−') + fmtNum(Math.abs(diff)) : '✓ مطابق'}</span>
       </div>
       ${sus.length ? `<div style="margin-top:10px;font-size:12.5px;font-weight:700">تغييرات اتعملت بعد ${cp.date} على حركات تاريخها ${cp.date} أو قبله (${sus.length}) — مجموع تأثيرها على الرقم: ${effSum > 0 ? '+' : effSum < 0 ? '−' : ''}${fmtNum(Math.abs(effSum))}</div>
-      <div class="tbl-wrap" style="margin-top:6px"><table><thead><tr><th>وقت التغيير</th><th>العملية</th><th>النوع</th><th>العميل</th><th>رقم</th><th>تاريخ الحركة</th><th>المبلغ</th><th>التأثير</th><th>الجهاز</th></tr></thead><tbody>
+      <div class="tbl-wrap" style="margin-top:6px"><table><thead><tr><th>وقت التغيير</th><th>العملية</th><th>النوع</th><th>العميل</th><th>رقم</th><th>${byEntry ? 'تاريخ الإضافة' : 'تاريخ المستند'}</th><th>المبلغ</th><th>التأثير</th><th>الجهاز</th></tr></thead><tbody>
       ${sus.map(x => { const e = x.e; return `<tr><td style="font-size:12px">${new Date(e.ts).toLocaleString('en-GB')}</td><td>${A[e.a] || e.a}</td><td>${K[e.k] || e.k}</td><td>${e.nm || nameOf(e.cid)}</td><td>${e.num || ''}</td><td>${x.rdate}</td><td>${e.amt === null || e.amt === undefined ? '—' : fmtNum(e.amt)}${e.a === 'edit' && e.old !== null && e.old !== undefined ? ' <span style="color:var(--gray-500);font-size:11px">(كان ' + fmtNum(e.old) + ')</span>' : ''}</td><td style="font-weight:700">${x.eff === null ? 'راجع يدوي' : (x.eff > 0 ? '+' : x.eff < 0 ? '−' : '') + fmtNum(Math.abs(x.eff))}</td><td style="font-size:11px">${e.dev || ''}</td></tr>`; }).join('')}
       </tbody></table></div>` : `<div style="margin-top:8px;font-size:12.5px;color:var(--gray-600)">${diff ? 'مفيش تغييرات متسجلة في سجل النشاط تفسر الفرق — راجع الرصيد الافتتاحي للعملاء أو عملاء اتحذفوا.' : 'مفيش تغييرات بعد التاريخ ده على حركات قديمة.'}</div>`}
     </div>`;
@@ -6095,6 +6108,10 @@ function renderTotalsLedgerTab() {
   <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
     <label style="font-weight:700">من</label><input type="date" value="${f.from}" onchange="tlFilter.from=this.value;renderTotalsLedgerTab()" style="padding:6px 10px;border:1px solid #ccc;border-radius:8px">
     <label style="font-weight:700">إلى</label><input type="date" value="${f.to}" onchange="tlFilter.to=this.value;renderTotalsLedgerTab()" style="padding:6px 10px;border:1px solid #ccc;border-radius:8px">
+    <select onchange="tlFilter.by=this.value;renderTotalsLedgerTab()" style="padding:6px 10px;border:1px solid #ccc;border-radius:8px">
+      <option value="entry" ${byEntry ? 'selected' : ''}>بتاريخ الإضافة للسيستم</option>
+      <option value="doc" ${byEntry ? '' : 'selected'}>بتاريخ المستند</option>
+    </select>
     <input placeholder="بحث بالعميل أو الرقم..." value="${f.q || ''}" onchange="tlFilter.q=this.value;renderTotalsLedgerTab()" style="padding:6px 10px;border:1px solid #ccc;border-radius:8px;min-width:180px">
     <button class="btn btn-xs btn-outline" onclick="exportTotalsLedger()"><i class="fa fa-file-excel"></i> Excel</button>
   </div>
@@ -6120,8 +6137,8 @@ function renderTotalsLedgerTab() {
 </div>
 <div class="card" style="padding:0;overflow:hidden">
   <div class="tbl-wrap"><table>
-    <thead><tr><th>التاريخ</th><th>النوع</th><th>العميل</th><th>البيان</th><th>المبلغ</th><th>إجمالي العملاء بعدها</th></tr></thead>
-    <tbody>${rows || '<tr><td colspan="6" style="text-align:center;color:var(--gray-400);padding:24px">مفيش حركات في الفترة دي</td></tr>'}</tbody>
+    <thead><tr><th>تاريخ الإضافة</th><th>تاريخ المستند</th><th>النوع</th><th>العميل</th><th>البيان</th><th>المبلغ</th><th>إجمالي العملاء بعدها</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="7" style="text-align:center;color:var(--gray-400);padding:24px">مفيش حركات في الفترة دي</td></tr>'}</tbody>
   </table></div>
 </div>`;
 }
@@ -6138,10 +6155,10 @@ function exportTotalsLedger() {
   const sid = currentSection, sec = DB[sid], f = window.tlFilter, nameOf = id => (sec.clients.find(c => c.id === id) || {}).name || '';
   const T = { inv: 'فاتورة', pay: 'دفعة', disc: 'خصم' }, all = tlMovements(sid);
   let run = tlR2(tlOpening(sid) + all.filter(m => m.date < f.from).reduce((a, m) => a + m.amt, 0));
-  const aoa = [['التاريخ', 'النوع', 'رقم', 'العميل', 'البيان', 'المبلغ', 'إجمالي العملاء بعدها'], [f.from, 'إجمالي أول الفترة', '', '', '', '', run]];
-  all.filter(m => m.date >= f.from && m.date <= f.to).forEach(m => { run = tlR2(run + m.amt); aoa.push([m.date, T[m.t], m.num || '', nameOf(m.cid), m.note, tlR2(m.amt), run]); });
+  const aoa = [['تاريخ الإضافة', 'تاريخ المستند', 'النوع', 'رقم', 'العميل', 'البيان', 'المبلغ', 'إجمالي العملاء بعدها'], [f.from, '', 'إجمالي أول الفترة', '', '', '', '', run]];
+  all.filter(m => m.date >= f.from && m.date <= f.to).forEach(m => { run = tlR2(run + m.amt); aoa.push([m.ent + (m.entOk ? '' : ' ≈'), m.doc, T[m.t], m.num || '', nameOf(m.cid), m.note, tlR2(m.amt), run]); });
   const wb = XLSX.utils.book_new(), ws = XLSX.utils.aoa_to_sheet(aoa);
-  ws['!cols'] = [{ wch: 12 }, { wch: 10 }, { wch: 8 }, { wch: 24 }, { wch: 50 }, { wch: 14 }, { wch: 18 }];
+  ws['!cols'] = [{ wch: 13 }, { wch: 12 }, { wch: 10 }, { wch: 8 }, { wch: 24 }, { wch: 50 }, { wch: 14 }, { wch: 18 }];
   XLSX.utils.book_append_sheet(wb, ws, 'حركة الإجمالي');
   XLSX.writeFile(wb, `حركة_الإجمالي_${SECTIONS[sid].name}_${f.from}_${f.to}.xlsx`.replace(/\s+/g, '_'));
 }
