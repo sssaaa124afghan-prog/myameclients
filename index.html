@@ -797,6 +797,42 @@ th{background:#f3f5fb!important;color:#4d5370!important;font-weight:600}
 </div>
 </div>
 
+<!-- QUICK INVOICES MODAL (عشتار) -->
+<div class="modal-overlay" id="quickInvModal">
+<div class="modal modal-lg">
+<div class="modal-header">
+  <h3><i class="fa fa-bolt" style="color:var(--warning)"></i> فواتير سريعة لعدة عملاء</h3>
+  <button class="close-btn" onclick="closeModal('quickInvModal')"><i class="fa fa-times"></i></button>
+</div>
+<div class="modal-body">
+  <div class="form-grid" style="margin-bottom:14px">
+    <div class="form-group"><label>التاريخ *</label><input id="qi_date" type="date"></div>
+    <div class="form-group"><label>عمولة المصنع لكل قطعة (د.إ)</label><input id="qi_rate" type="number" min="0" step="0.01" oninput="qiRecalc()"></div>
+  </div>
+  <div style="font-size:12px;color:var(--gray-500);margin-bottom:8px">كل صف = فاتورة عميل + فاتورة مصنع تلقائي (العمولة = القطع × العمولة، المصنع = الإجمالي − العمولة).</div>
+  <div style="overflow:visible;padding-bottom:4px">
+  <table>
+    <thead><tr><th style="width:34px">#</th><th style="width:120px">رقم فاتورة عشتار</th><th>العميل</th><th style="width:100px">القطع</th><th style="width:140px">الإجمالي (د.إ)</th><th style="width:140px">التاريخ (اختياري)</th><th style="width:110px">للمصنع</th><th style="width:40px"></th></tr></thead>
+    <tbody id="qi_rows"></tbody>
+  </table>
+  </div>
+  <button class="btn btn-xs btn-outline" style="margin-top:10px" onclick="qiAddRow()"><i class="fa fa-plus"></i> صف</button>
+  <div id="qi_errors" style="display:none;margin-top:12px;padding:10px 14px;background:#fef2f2;border:1.5px solid #fca5a5;border-radius:var(--radius);font-size:12.5px;color:#b91c1c;font-weight:600"></div>
+  <div style="margin-top:14px;padding:12px 16px;background:#f0fdf4;border:1.5px solid #86efac;border-radius:var(--radius);display:flex;gap:18px;flex-wrap:wrap;font-weight:700;color:#15803d;font-size:13px">
+    <span>عدد الفواتير: <b id="qi_cnt">0</b></span>
+    <span>إجمالي القطع: <b id="qi_pcs">0</b></span>
+    <span>إجمالي المبالغ: <b id="qi_tot">0.00</b></span>
+    <span>إجمالي العمولة: <b id="qi_comm">0.00</b></span>
+    <span>إجمالي المصنع: <b id="qi_fac">0.00</b></span>
+  </div>
+</div>
+<div class="modal-footer">
+  <button class="btn btn-outline" onclick="closeModal('quickInvModal')">إلغاء</button>
+  <button class="btn btn-success" onclick="saveQuickInvoices()"><i class="fa fa-check"></i> حفظ كل الفواتير</button>
+</div>
+</div>
+</div>
+
 <!-- SYNC SETTINGS MODAL -->
 <div class="modal-overlay" id="syncModal">
 <div class="modal modal-lg">
@@ -3132,6 +3168,7 @@ const html = `
 <button class="btn btn-primary" onclick="openInvoiceModal()">
 <i class="fa fa-plus"></i> فاتورة جديدة
 </button>
+${currentSection === 'ishtar_clients' ? `<button class="btn btn-info" onclick="openQuickInvModal()" title="أكثر من فاتورة لأكثر من عميل + فاتورة المصنع تلقائي"><i class="fa fa-bolt"></i> فواتير سريعة</button>` : ''}
 </div>
 
 <div class="card" style="padding:0;overflow:hidden">
@@ -5817,6 +5854,156 @@ window.cleanStorage = cleanStorage;
 window.downloadStatementPDF = downloadStatementPDF;
 window.downloadAllClientsPDF = downloadAllClientsPDF;
 window.openBulkPaymentModal = openBulkPaymentModal;
+/* ═══════════════════════════════════════════════
+   ⚡ فواتير سريعة لعدة عملاء (عشتار) — فاتورة عميل + فاتورة مصنع تلقائي
+═══════════════════════════════════════════════ */
+const QI_SECTION = 'ishtar_clients';
+let qiRowSeq = 0;
+function qiNorm(s) { return String(s || '').replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/\s+/g, ' ').trim().toLowerCase(); }
+function qiR2(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+function qiDefaultRate() {
+  const F = DB[FACTORY_MAP[QI_SECTION]];
+  const c = F && (F.commissions || []).find(x => Number(x.rate) > 0);
+  return c ? Number(c.rate) : 20;
+}
+function openQuickInvModal() {
+  if (currentSection !== QI_SECTION) { toast('⚠ الفواتير السريعة لقسم عملاء عشتار فقط', 'warning'); return; }
+  document.getElementById('qi_date').value = today();
+  document.getElementById('qi_rate').value = qiDefaultRate();
+  document.getElementById('qi_rows').innerHTML = '';
+  document.getElementById('qi_errors').style.display = 'none';
+  for (let i = 0; i < 3; i++) qiAddRow();
+  openModal('quickInvModal');
+}
+function qiAddRow() {
+  const tb = document.getElementById('qi_rows');
+  const rid = 'qir' + (++qiRowSeq);
+  const tr = document.createElement('tr');
+  tr.id = rid;
+  tr.innerHTML = `<td class="qi-n"></td>
+    <td><input type="number" class="qi-ish" min="1" placeholder="رقم" oninput="qiRecalc()" style="width:100%"></td>
+    <td class="qi-cl"></td>
+    <td><input type="number" class="qi-pcs" min="1" step="1" placeholder="0" oninput="qiRecalc()" style="width:100%"></td>
+    <td><input type="number" class="qi-tot" min="0" step="0.01" placeholder="0.00" oninput="qiRecalc()" style="width:100%"></td>
+    <td><input type="date" class="qi-date" style="width:100%"></td>
+    <td class="qi-fac" style="font-weight:700;font-size:12px">—</td>
+    <td><button class="btn btn-xs btn-outline" title="حذف الصف" onclick="document.getElementById('${rid}').remove();qiRecalc()"><i class="fa fa-times"></i></button></td>`;
+  tb.appendChild(tr);
+  const opts = [{ value: '__new__', label: '➕ عميل جديد…' }].concat(
+    DB[QI_SECTION].clients.slice().sort((a, b) => a.name.localeCompare(b.name, 'ar')).map(c => ({ value: c.id, label: c.name })));
+  const sd = createSearchableSelect(opts, '-- اختر العميل --', '', (val) => {
+    if (val !== '__new__') return;
+    const name = (prompt('اسم العميل الجديد:') || '').replace(/['"<>]/g, '').trim();
+    if (!name) { sd.setValue(''); return; }
+    const ex = DB[QI_SECTION].clients.find(c => qiNorm(c.name) === qiNorm(name));
+    if (ex) { sd.setValue(ex.id); toast('العميل موجود بالفعل — اتحدد', 'info'); return; }
+    const v = 'new:' + name;
+    if (!opts.some(o => o.value === v)) opts.push({ value: v, label: '🆕 ' + name });
+    sd.setValue(v);
+  });
+  sd.classList.add('qi-sdrop');
+  tr.querySelector('.qi-cl').appendChild(sd);
+  qiRecalc();
+}
+function qiRecalc() {
+  const rate = Number(document.getElementById('qi_rate').value) || 0;
+  let cnt = 0, pcs = 0, tot = 0, comm = 0;
+  document.querySelectorAll('#qi_rows tr').forEach((tr, i) => {
+    tr.querySelector('.qi-n').textContent = i + 1;
+    const p = Number(tr.querySelector('.qi-pcs').value) || 0, t = Number(tr.querySelector('.qi-tot').value) || 0;
+    const c = qiR2(p * rate), f = qiR2(t - c);
+    tr.querySelector('.qi-fac').textContent = (p && t) ? fmtNum(f) : '—';
+    tr.querySelector('.qi-fac').style.color = (p && t && f <= 0) ? 'var(--danger)' : '';
+    if (p || t) { cnt++; pcs += p; tot += t; comm += c; }
+  });
+  document.getElementById('qi_cnt').textContent = cnt;
+  document.getElementById('qi_pcs').textContent = fmtNum(pcs, 0);
+  document.getElementById('qi_tot').textContent = fmtNum(tot);
+  document.getElementById('qi_comm').textContent = fmtNum(comm);
+  document.getElementById('qi_fac').textContent = fmtNum(tot - comm);
+}
+function saveQuickInvoices() {
+  const S = QI_SECTION, sec = DB[S], fId = FACTORY_MAP[S], F = DB[fId];
+  const rate = Number(document.getElementById('qi_rate').value) || 0;
+  const baseDate = document.getElementById('qi_date').value;
+  const errs = [], rows = [], seen = new Set();
+  if (!F || !F.clients.length) errs.push('لا يوجد حساب في قسم المصنع');
+  if (rate <= 0) errs.push('عمولة المصنع لكل قطعة لازم تكون أكبر من صفر');
+  if (!baseDate) errs.push('التاريخ مطلوب');
+  document.querySelectorAll('#qi_rows tr').forEach((tr, i) => {
+    tr.style.background = '';
+    const ish = String(tr.querySelector('.qi-ish').value || '').trim();
+    const cl = tr.querySelector('.qi-sdrop').getValue();
+    const pcs = Number(tr.querySelector('.qi-pcs').value) || 0;
+    const total = qiR2(tr.querySelector('.qi-tot').value);
+    const date = tr.querySelector('.qi-date').value || baseDate;
+    if (!ish && !cl && !pcs && !total) return;            // صف فاضي → يتجاهل
+    const n = i + 1, e0 = errs.length;
+    if (!ish) errs.push(`صف ${n}: رقم فاتورة عشتار مطلوب`);
+    if (!cl) errs.push(`صف ${n}: اختر العميل`);
+    if (!(pcs > 0) || !Number.isInteger(pcs)) errs.push(`صف ${n}: عدد القطع لازم رقم صحيح أكبر من صفر`);
+    if (!(total > 0)) errs.push(`صف ${n}: الإجمالي لازم أكبر من صفر`);
+    if (pcs > 0 && total > 0 && total - pcs * rate <= 0) errs.push(`صف ${n}: مبلغ المصنع هيطلع صفر أو سالب`);
+    if (ish) {
+      if (seen.has(ish)) errs.push(`صف ${n}: رقم عشتار ${ish} متكرر في الفورم`);
+      seen.add(ish);
+      const dup = sec.invoices.find(x => !x.deleted && (x.notes || '').includes('فاتورة عشتار رقم ' + ish + ' '));
+      if (dup) errs.push(`صف ${n}: فاتورة عشتار ${ish} متسجلة قبل كده (فاتورة #${dup.num})`);
+    }
+    if (errs.length > e0) tr.style.background = '#fef2f2';
+    else rows.push({ ish, cl, pcs, total, date });
+  });
+  if (!errs.length && !rows.length) errs.push('مفيش ولا فاتورة في الفورم');
+  const box = document.getElementById('qi_errors');
+  if (errs.length) { box.innerHTML = '❌ متحفظش أي حاجة:<br>' + errs.join('<br>'); box.style.display = 'block'; return; }
+  box.style.display = 'none';
+
+  // عملاء جدد
+  const newIds = {};
+  rows.forEach(r => {
+    if (!r.cl.startsWith('new:')) return;
+    const name = r.cl.slice(4);
+    if (!newIds[name]) {
+      const ex = sec.clients.find(c => qiNorm(c.name) === qiNorm(name));
+      if (ex) newIds[name] = ex.id;
+      else { const c = { id: uid(), name, phone: '', city: 'العراق', balance: 0, notes: 'عميل عشتار', updatedAt: Date.now() }; sec.clients.push(c); newIds[name] = c.id; }
+    }
+    r.cl = newIds[name];
+  });
+
+  let num = sec.invoices.length ? Math.max(...sec.invoices.map(i => i.num || 0)) + 1 : 1001;
+  let fNum = F.invoices.length ? Math.max(...F.invoices.map(i => i.num || 0)) + 1 : 1001;
+  const fClient = F.clients[0], made = [];
+  rows.forEach(r => {
+    const cName = (sec.clients.find(c => c.id === r.cl) || {}).name || '';
+    const comm = qiR2(r.pcs * rate), facAmt = qiR2(r.total - comm);
+    const [y, mo, da] = r.date.split('-');
+    const inv = { id: uid(), num: num++, date: r.date, clientId: r.cl,
+      items: [{ desc: `فساتين نسائية — فاتورة عشتار ${r.ish} — ${r.pcs} قطعة`, qty: 1, price: r.total }],
+      subtotal: r.total, discount: 0, total: r.total, pieces: r.pcs,
+      notes: `فاتورة عشتار رقم ${r.ish} بتاريخ ${da}/${mo}/${y} — ${r.pcs} قطعة فساتين نسائية`,
+      image: null, deleted: false, updatedAt: Date.now() };
+    const commLines = [{ desc: 'عمولة', pieces: r.pcs, rate, comm }];
+    const fi = { id: uid(), num: fNum++, date: r.date, clientId: fClient.id,
+      items: [{ desc: 'مقابل فاتورة عميل #' + inv.num, qty: 1, price: facAmt }],
+      subtotal: facAmt, discount: 0, total: facAmt,
+      notes: `مقابل فاتورة عميل #${inv.num} (${cName} — فاتورة عشتار ${r.ish}) | عمولة: ${fmtNum(comm)} د.إ | عمولة: ${fmtNum(r.pcs, 0)} قطعة × ${fmtNum(rate)} = ${fmtNum(comm)} د.إ`,
+      image: null, deleted: false, updatedAt: Date.now(), srcInvId: inv.id, srcSection: S, commLines, totalCommission: comm };
+    Object.assign(inv, { factoryInvId: fi.id, factoryInvNum: fi.num, factoryId: fId });
+    sec.invoices.push(inv); F.invoices.push(fi);
+    made.push(`#${inv.num} ${cName} ${fmtNum(r.total)} ← مصنع #${fi.num} ${fmtNum(facAmt)}`);
+  });
+  saveDB();
+  closeModal('quickInvModal');
+  renderInvoicesTab();
+  toast(`✅ اتسجلت ${made.length} فاتورة عميل + ${made.length} فاتورة مصنع`, 'success', 6000);
+  console.table(made);
+}
+window.openQuickInvModal = openQuickInvModal;
+window.qiAddRow = qiAddRow;
+window.qiRecalc = qiRecalc;
+window.saveQuickInvoices = saveQuickInvoices;
+
 window.openSyncModal = openSyncModal;
 window.syncPush = syncPush;
 window.syncPull = syncPull;
